@@ -1,8 +1,12 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildJobs, buildTargets, easArgs, groupTargets, runJobs, type JobStatus, type SpawnFn } from "../src/runner";
+import { buildJobs, buildTargets, easArgs, eoasToken, groupTargets, jobCommand, PLATFORMS, runJobs, type JobStatus, type SpawnFn } from "../src/runner";
+import { parseConfig, removeChannel, removeVersion, renameChannel } from "../src/store";
 import type { OtaConfig } from "../src/store";
 
 const cfg: OtaConfig = {
@@ -113,5 +117,81 @@ describe("runJobs", () => {
       [1, "running"],
       [1, "failed"],
     ]);
+  });
+});
+
+describe("jobCommand", () => {
+  const job = { channel: "staging", version: "1.0.0", platforms: [...PLATFORMS] };
+  const message = 'say "hi"; $(echo x)';
+
+  it("uses eas when no tool is set", () => {
+    expect(jobCommand(job, "m").command).toBe("eas");
+    expect(jobCommand({ ...job, environment: "preview" }, "m").args.slice(-2)).toEqual([
+      "--environment",
+      "preview",
+    ]);
+  });
+
+  it("publishes with eoas, never splicing the message into a shell string", () => {
+    const direct = jobCommand({ ...job, tool: "eoas" }, message);
+    expect(direct.command).toBe("npx");
+    expect(direct.args.at(-1)).toBe(message);
+
+    const wrapped = jobCommand({ ...job, tool: "eoas", environment: "preview" }, message, false);
+    expect(wrapped.args[2]).toBe(
+      'npx -y eoas@3.2.6 publish --branch staging --nonInteractive --disableRepositoryCheck -m "$OTA_MESSAGE"',
+    );
+    expect(wrapped.env.OTA_MESSAGE).toBe(message);
+  });
+
+  it("keeps settings through config edits and rejects unsafe ones", () => {
+    const text = (environment: string) =>
+      JSON.stringify({
+        versions: ["1.0.0"],
+        channels: { a: ["1.0.0"] },
+        settings: { a: { tool: "eoas", environment } },
+      });
+    const cfg = renameChannel(removeVersion(parseConfig(text("preview")), "1.0.0"), "a", "b");
+    expect(cfg.settings).toEqual({ b: { tool: "eoas", environment: "preview" } });
+    expect(removeChannel(cfg, "b").settings).toEqual({});
+    expect(() => parseConfig(text("x; rm"))).toThrow("environment");
+  });
+});
+
+describe("eoasToken", () => {
+  it("reads the named variable from .env", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ota-"));
+    fs.writeFileSync(
+      path.join(root, ".env"),
+      '# OTA_T=no\r\nOTA_T_OTHER=x\r\nexport OTA_T="abc=#1"\r\nOTA_U=plain # note\r\nOTA_E=\r\nNEXT=y\r\n',
+    );
+    expect(eoasToken(root, "OTA_T")).toBe("abc=#1");
+    expect(eoasToken(root, "OTA_U")).toBe("plain");
+    expect(eoasToken(root, "OTA_E")).toBeUndefined();
+    expect(eoasToken(root, "OTA_MISSING")).toBeUndefined();
+    fs.rmSync(root, { recursive: true });
+  });
+});
+
+describe("envFile", () => {
+  const job = { channel: "a", version: "2.0.0", platforms: [...PLATFORMS], envFile: ".env.x" };
+
+  it("is loaded for the publish without overriding the version, and stops if missing", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ota-"));
+    let seen: NodeJS.ProcessEnv | undefined;
+    const spawnFn: SpawnFn = (_command, _args, options) => {
+      seen = options.env;
+      const child = new EventEmitter() as ChildProcess;
+      queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    expect(await runJobs([job], "m", { cwd: root, spawnFn })).toBe(false);
+    expect(seen).toBeUndefined();
+
+    fs.writeFileSync(path.join(root, ".env.x"), "OTA_A=1\nAPP_VERSION=9.9.9\n");
+    expect(await runJobs([job], "m", { cwd: root, spawnFn })).toBe(true);
+    expect(seen).toMatchObject({ OTA_A: "1", APP_VERSION: "2.0.0" });
+    expect(process.env.OTA_A).toBeUndefined();
+    fs.rmSync(root, { recursive: true });
   });
 });

@@ -59,6 +59,31 @@ Everything is stored in `.ota.json` in the project root (next to `app.json` / `a
 }
 ```
 
+### Publishing to xprem, and environment variables
+
+Add a `settings` entry for a channel by editing `.ota.json` (there is no screen for it):
+
+```json
+{
+  "versions": ["1.0.0"],
+  "channels": { "staging": ["1.0.0"], "production": ["1.0.0"] },
+  "settings": { "staging": { "tool": "eoas", "environment": "preview" } }
+}
+```
+
+- `tool`: `eas` (default) runs `eas update`. `eoas` publishes to a self-hosted xprem server, using the channel name as the branch.
+- `environment`: an EAS environment to take variables from. With `eas` it is passed as `--environment`; with `eoas` the publish is wrapped in `eas env:exec`.
+
+- `envFile`: a file such as `.env` or `.env.staging` to load for that channel's publish. It overrides your shell (but not `APP_VERSION`), `environment` values override it, and the push stops if it is missing. `${OTHER}` references are not expanded.
+
+For `eoas`:
+
+- Put an xprem API token in the project's `.env` (or your shell) as `EOO_TOKEN`. To use another variable name, set `"tokenEnv": "XPREM_TOKEN"` in the channel's settings. Don't prefix it with `EXPO_PUBLIC_`, or it can end up in the app.
+- It does not load `.env` files. Use `envFile` or `environment`, or export the variables in your shell first.
+- `ota` turns off its clean-repository check, so uncommitted changes are published too.
+- Don't store `APP_VERSION` in the EAS environment: it would override the version being pushed.
+- On Windows with `environment`, double quotes in the message become single quotes.
+
 ## Requirements for your app
 
 Each update runs with `APP_VERSION=<version>` in the environment. Your app config must read it:

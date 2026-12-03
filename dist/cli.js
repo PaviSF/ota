@@ -6,7 +6,7 @@ import { render } from "ink";
 
 // src/app.tsx
 import os from "os";
-import path2 from "path";
+import path3 from "path";
 import { Box as Box12, Text as Text13, useApp } from "ink";
 import { useCallback, useRef, useState as useState11 } from "react";
 
@@ -40,6 +40,7 @@ import { useState as useState3 } from "react";
 import fs from "fs";
 import path from "path";
 var CONFIG_FILE = ".ota.json";
+var TOOLS = ["eas", "eoas"];
 var emptyConfig = () => ({ versions: [], channels: {} });
 var isEmptyConfig = (cfg) => cfg.versions.length === 0 && Object.keys(cfg.channels).length === 0;
 var VERSION_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
@@ -80,6 +81,7 @@ function addVersion(cfg, raw) {
 }
 function removeVersion(cfg, version) {
   return {
+    ...cfg,
     versions: cfg.versions.filter((v) => v !== version),
     channels: Object.fromEntries(
       Object.entries(cfg.channels).map(([name, vs]) => [name, vs.filter((v) => v !== version)])
@@ -98,16 +100,19 @@ function renameChannel(cfg, from, raw) {
   if (!hasChannel(cfg, from)) throw new Error(`Channel ${from} does not exist`);
   if (to === from) return cfg;
   if (hasChannel(cfg, to)) throw new Error(`Channel ${to} already exists`);
+  const renamed = (record) => Object.fromEntries(
+    Object.entries(record).map(([name, value]) => [name === from ? to : name, value])
+  );
   return {
     ...cfg,
-    channels: Object.fromEntries(
-      Object.entries(cfg.channels).map(([name, vs]) => [name === from ? to : name, vs])
-    )
+    channels: renamed(cfg.channels),
+    ...cfg.settings && { settings: renamed(cfg.settings) }
   };
 }
 function removeChannel(cfg, name) {
   const { [name]: _removed, ...rest } = cfg.channels;
-  return { ...cfg, channels: rest };
+  const { [name]: _settings, ...settings } = cfg.settings ?? {};
+  return { ...cfg, channels: rest, ...cfg.settings && { settings } };
 }
 function assignVersions(cfg, channel, versions) {
   if (!hasChannel(cfg, channel)) throw new Error(`Channel ${channel} does not exist`);
@@ -139,10 +144,36 @@ function parseConfig(text) {
       if (!isStringArray(assigned)) throw new Error(`channel "${name}" must be a list of versions`);
       cfg = assignVersions(addChannel(cfg, name), name, assigned);
     }
+    if (data.settings !== void 0) cfg = { ...cfg, settings: parseSettings(cfg, data.settings) };
   } catch (err) {
     throw bad(err.message);
   }
   return cfg;
+}
+var ENVIRONMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+function parseSettings(cfg, data) {
+  if (!isObject(data)) throw new Error(`"settings" must be an object`);
+  for (const [name, value] of Object.entries(data)) {
+    const at = `settings for "${name}"`;
+    if (!hasChannel(cfg, name)) throw new Error(`${at}: no such channel`);
+    if (!isObject(value)) throw new Error(`${at} must be an object`);
+    const { tool, environment, tokenEnv, envFile, ...unknown } = value;
+    const extra = Object.keys(unknown);
+    if (extra.length) throw new Error(`${at}: unknown key(s) ${extra.join(", ")}`);
+    if (tool !== void 0 && !TOOLS.includes(tool)) {
+      throw new Error(`${at}: "tool" must be ${TOOLS.join(" or ")}`);
+    }
+    if (environment !== void 0 && !(typeof environment === "string" && ENVIRONMENT_RE.test(environment))) {
+      throw new Error(`${at}: "environment" must be a name like preview`);
+    }
+    if (tokenEnv !== void 0 && !(typeof tokenEnv === "string" && /^[A-Za-z_]\w*$/.test(tokenEnv))) {
+      throw new Error(`${at}: "tokenEnv" must be a variable name like EOO_TOKEN`);
+    }
+    if (envFile !== void 0 && !(typeof envFile === "string" && envFile)) {
+      throw new Error(`${at}: "envFile" must be a file name like .env`);
+    }
+  }
+  return data;
 }
 function loadConfig(root) {
   let text;
@@ -523,21 +554,24 @@ import { Box as Box9, Text as Text10 } from "ink";
 import { useEffect as useEffect2, useState as useState8 } from "react";
 
 // src/runner.ts
+import fs2 from "fs";
+import path2 from "path";
 import spawn from "cross-spawn";
 var PLATFORMS = ["android", "ios"];
 function buildTargets(cfg, channels, platforms = PLATFORMS) {
   return channels.flatMap(
     (channel) => (cfg.channels[channel] ?? []).flatMap(
-      (version) => platforms.map((platform) => ({ channel, version, platform }))
+      (version) => platforms.map((platform) => ({ ...cfg.settings?.[channel], channel, version, platform }))
     )
   );
 }
 var targetKey = (t) => `${t.channel}\0${t.version}\0${t.platform}`;
 function groupTargets(targets) {
   const jobs = /* @__PURE__ */ new Map();
-  for (const { channel, version, platform } of targets) {
+  for (const { platform, ...target } of targets) {
+    const { channel, version } = target;
     const key = `${channel}\0${version}`;
-    const job = jobs.get(key) ?? { channel, version, platforms: [] };
+    const job = jobs.get(key) ?? { ...target, platforms: [] };
     if (!job.platforms.includes(platform)) job.platforms.push(platform);
     jobs.set(key, job);
   }
@@ -545,13 +579,34 @@ function groupTargets(targets) {
   return [...jobs.values()];
 }
 var buildJobs = (cfg, channels, platforms = PLATFORMS) => groupTargets(buildTargets(cfg, channels, platforms));
-var jobLabel = (job) => `${job.channel} \xB7 ${job.version} \xB7 ${job.platforms.join("+")}`;
+function jobLabel(job) {
+  const how = [job.tool === "eoas" && "eoas", job.environment && `env ${job.environment}`, job.envFile && `file ${job.envFile}`].filter(Boolean).join(", ");
+  return `${job.channel} \xB7 ${job.version} \xB7 ${job.platforms.join("+")}${how && ` [${how}]`}`;
+}
+var EOAS = "eoas@3.2.6";
 function easArgs(job, message) {
   if (job.platforms.length === 0) throw new Error("No platform selected");
   const args = ["update", "--channel", job.channel];
   if (job.platforms.length < PLATFORMS.length) args.push("-p", job.platforms[0]);
   args.push("-m", message, "--non-interactive");
+  if (job.environment) args.push("--environment", job.environment);
   return args;
+}
+function jobCommand(job, message, windows = process.platform === "win32") {
+  const env = { APP_VERSION: job.version };
+  if (job.tool !== "eoas") return { command: "eas", args: easArgs(job, message), env };
+  if (job.platforms.length === 0) throw new Error("No platform selected");
+  const args = ["-y", EOAS, "publish", "--branch", job.channel];
+  if (job.platforms.length < PLATFORMS.length) args.push("--platform", job.platforms[0]);
+  args.push("--nonInteractive", "--disableRepositoryCheck", "-m");
+  if (!job.environment) return { command: "npx", args: [...args, message], env };
+  env.OTA_MESSAGE = windows ? message.replace(/"/g, "'") : message;
+  const ref = windows ? '"%OTA_MESSAGE%"' : '"$OTA_MESSAGE"';
+  return {
+    command: "eas",
+    args: ["env:exec", job.environment, ["npx", ...args, ref].join(" "), "--non-interactive"],
+    env
+  };
 }
 var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 function lineReader(emit) {
@@ -572,6 +627,22 @@ function lineReader(emit) {
     }
   };
 }
+var ENV_LINE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w*)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)'|([^#\r\n]*))/gm;
+function readEnvFile(root, file) {
+  let text;
+  try {
+    text = fs2.readFileSync(path2.resolve(root, file), "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT") return;
+    throw err;
+  }
+  return Object.fromEntries(
+    [...text.matchAll(ENV_LINE)].map((m) => [m[1], m[2] ?? m[3] ?? m[4].trim()])
+  );
+}
+function eoasToken(root, name = "EOO_TOKEN") {
+  return readEnvFile(root, ".env")?.[name] || process.env[name] || void 0;
+}
 var current;
 function killCurrent() {
   current?.kill();
@@ -590,16 +661,29 @@ function runJob(job, message, opts) {
     const emit = (line) => opts.onOutput?.(line);
     const stdout = lineReader(emit);
     const stderr = lineReader(emit);
-    const child = (opts.spawnFn ?? spawn)("eas", easArgs(job, message), {
+    const { command, args, env } = jobCommand(job, message);
+    const abort = (why) => {
+      if (opts.inherit) console.error(why);
+      else emit(why);
+      settle(1);
+    };
+    const fileEnv = job.envFile ? readEnvFile(opts.cwd, job.envFile) : {};
+    if (!fileEnv) return abort(`${job.envFile} not found`);
+    if (job.tool === "eoas") {
+      const token = fileEnv[job.tokenEnv ?? "EOO_TOKEN"] || eoasToken(opts.cwd, job.tokenEnv);
+      if (token) env.EOO_TOKEN = token;
+      else if (job.tokenEnv) return abort(`${job.tokenEnv} is not set in .env or the shell`);
+    }
+    const child = (opts.spawnFn ?? spawn)(command, args, {
       cwd: opts.cwd,
-      env: { ...process.env, APP_VERSION: job.version },
+      env: { ...process.env, ...fileEnv, ...env },
       stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"]
     });
     current = child;
     child.stdout?.on("data", (chunk) => stdout.push(chunk));
     child.stderr?.on("data", (chunk) => stderr.push(chunk));
     child.on("error", (err) => {
-      emit(`Failed to start eas: ${err.message}`);
+      emit(`Failed to start ${command}: ${err.message}`);
       settle(1);
     });
     child.on("close", (code) => settle(code ?? 1));
@@ -1018,7 +1102,7 @@ function App({ root, initialConfig, defaultMessage, start = "home" }) {
       /* @__PURE__ */ jsx14(Text13, { bold: true, color: "cyan", children: "ota" }),
       /* @__PURE__ */ jsxs13(Text13, { children: [
         " \xB7 ",
-        path2.basename(root),
+        path3.basename(root),
         " "
       ] }),
       /* @__PURE__ */ jsxs13(Text13, { dimColor: true, children: [
@@ -1046,14 +1130,14 @@ function lastCommitMessage(cwd) {
 }
 
 // src/project.ts
-import fs2 from "fs";
-import path3 from "path";
+import fs3 from "fs";
+import path4 from "path";
 var MARKERS = ["app.json", "app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"];
 function findProjectRoot(start = process.cwd()) {
-  let dir = path3.resolve(start);
+  let dir = path4.resolve(start);
   for (; ; ) {
-    if (MARKERS.some((m) => fs2.existsSync(path3.join(dir, m)))) return dir;
-    const parent = path3.dirname(dir);
+    if (MARKERS.some((m) => fs3.existsSync(path4.join(dir, m)))) return dir;
+    const parent = path4.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
   }

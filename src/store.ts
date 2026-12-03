@@ -3,10 +3,25 @@ import path from "node:path";
 
 export const CONFIG_FILE = ".ota.json";
 
+export const TOOLS = ["eas", "eoas"] as const;
+
+export interface ChannelSettings {
+  /** "eas" (default) is EAS Update; "eoas" publishes to a self-hosted xprem server. */
+  tool?: (typeof TOOLS)[number];
+  /** EAS environment whose variables the update is built with. */
+  environment?: string;
+  /** eoas only: variable in .env (or the shell) holding the xprem token. Default EOO_TOKEN. */
+  tokenEnv?: string;
+  /** Env file, relative to the project root, loaded for this channel's publish only. */
+  envFile?: string;
+}
+
 export interface OtaConfig {
   versions: string[];
   /** channel name -> versions assigned to it */
   channels: Record<string, string[]>;
+  /** channel name -> how to publish it; absent means plain `eas update` */
+  settings?: Record<string, ChannelSettings>;
 }
 
 export const emptyConfig = (): OtaConfig => ({ versions: [], channels: {} });
@@ -61,6 +76,7 @@ export function addVersion(cfg: OtaConfig, raw: string): OtaConfig {
 /** Removes the version and drops it from every channel it was assigned to. */
 export function removeVersion(cfg: OtaConfig, version: string): OtaConfig {
   return {
+    ...cfg,
     versions: cfg.versions.filter((v) => v !== version),
     channels: Object.fromEntries(
       Object.entries(cfg.channels).map(([name, vs]) => [name, vs.filter((v) => v !== version)]),
@@ -81,17 +97,21 @@ export function renameChannel(cfg: OtaConfig, from: string, raw: string): OtaCon
   if (!hasChannel(cfg, from)) throw new Error(`Channel ${from} does not exist`);
   if (to === from) return cfg;
   if (hasChannel(cfg, to)) throw new Error(`Channel ${to} already exists`);
+  const renamed = <T>(record: Record<string, T>) =>
+    Object.fromEntries(
+      Object.entries(record).map(([name, value]) => [name === from ? to : name, value]),
+    );
   return {
     ...cfg,
-    channels: Object.fromEntries(
-      Object.entries(cfg.channels).map(([name, vs]) => [name === from ? to : name, vs]),
-    ),
+    channels: renamed(cfg.channels),
+    ...(cfg.settings && { settings: renamed(cfg.settings) }),
   };
 }
 
 export function removeChannel(cfg: OtaConfig, name: string): OtaConfig {
   const { [name]: _removed, ...rest } = cfg.channels;
-  return { ...cfg, channels: rest };
+  const { [name]: _settings, ...settings } = cfg.settings ?? {};
+  return { ...cfg, channels: rest, ...(cfg.settings && { settings }) };
 }
 
 export function assignVersions(cfg: OtaConfig, channel: string, versions: string[]): OtaConfig {
@@ -130,10 +150,45 @@ export function parseConfig(text: string): OtaConfig {
       if (!isStringArray(assigned)) throw new Error(`channel "${name}" must be a list of versions`);
       cfg = assignVersions(addChannel(cfg, name), name, assigned);
     }
+    if (data.settings !== undefined) cfg = { ...cfg, settings: parseSettings(cfg, data.settings) };
   } catch (err) {
     throw bad((err as Error).message);
   }
   return cfg;
+}
+
+// The environment ends up in a shell command, so only plain names are allowed.
+const ENVIRONMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+
+function parseSettings(cfg: OtaConfig, data: unknown): Record<string, ChannelSettings> {
+  if (!isObject(data)) throw new Error(`"settings" must be an object`);
+  for (const [name, value] of Object.entries(data)) {
+    const at = `settings for "${name}"`;
+    if (!hasChannel(cfg, name)) throw new Error(`${at}: no such channel`);
+    if (!isObject(value)) throw new Error(`${at} must be an object`);
+    const { tool, environment, tokenEnv, envFile, ...unknown } = value;
+    const extra = Object.keys(unknown);
+    if (extra.length) throw new Error(`${at}: unknown key(s) ${extra.join(", ")}`);
+    if (tool !== undefined && !TOOLS.includes(tool as (typeof TOOLS)[number])) {
+      throw new Error(`${at}: "tool" must be ${TOOLS.join(" or ")}`);
+    }
+    if (
+      environment !== undefined &&
+      !(typeof environment === "string" && ENVIRONMENT_RE.test(environment))
+    ) {
+      throw new Error(`${at}: "environment" must be a name like preview`);
+    }
+    if (
+      tokenEnv !== undefined &&
+      !(typeof tokenEnv === "string" && /^[A-Za-z_]\w*$/.test(tokenEnv))
+    ) {
+      throw new Error(`${at}: "tokenEnv" must be a variable name like EOO_TOKEN`);
+    }
+    if (envFile !== undefined && !(typeof envFile === "string" && envFile)) {
+      throw new Error(`${at}: "envFile" must be a file name like .env`);
+    }
+  }
+  return data as Record<string, ChannelSettings>;
 }
 
 /** Returns null when the project has no config file yet. */
