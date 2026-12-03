@@ -1,6 +1,6 @@
 {
   "name": "@pavisf/ota",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Interactive terminal app for pushing EAS OTA updates to saved channels and versions",
   "type": "module",
   "bin": {
